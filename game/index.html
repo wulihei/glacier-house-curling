@@ -1,0 +1,668 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glacier House — Championship Curling</title>
+<link rel="stylesheet" href="src/style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo">🥌</span><div>
+    <h1>GLACIER HOUSE</h1><p>Championship Curling · sweep hard, curl late</p>
+  </div></div>
+  <div class="scorebug">
+    <div class="team red"><span class="dot"></span>RED <b id="score-red">0</b><span class="hammer" id="hammer-red" title="Hammer (last stone)">🔨</span></div>
+    <div class="endbox">END <b id="end-num">1</b><span id="end-of">/ 6</span></div>
+    <div class="team yellow"><span class="dot"></span>YELLOW <b id="score-yellow">0</b><span class="hammer" id="hammer-yellow" title="Hammer (last stone)">🔨</span></div>
+  </div>
+  <div class="headbtns">
+    <button id="btn-help">? How to play</button>
+    <button id="btn-sound">🔊 Sound</button>
+    <button id="btn-new">↺ New match</button>
+  </div>
+</header>
+
+<main>
+  <section class="stage">
+    <canvas id="ice" width="960" height="540"></canvas>
+    <div id="banner" class="hidden"></div>
+    <div id="overlay" class="hidden"></div>
+  </section>
+
+  <aside>
+    <div class="card turn">
+      <div id="turn-label">Your stone</div>
+      <div id="stones-left" class="stones-left"></div>
+      <p id="hint">Move the mouse to aim · hold &amp; release to throw · hold mouse / S while it slides to <b>sweep</b></p>
+    </div>
+
+    <div class="card controls">
+      <label>Power <span id="power-val"></span></label>
+      <div class="meter"><div id="power-fill"></div><div class="meter-mark" style="left:46%" title="Draw weight"></div></div>
+      <label>Curl <span id="curl-val">straight</span></label>
+      <input id="curl" type="range" min="-100" max="100" value="35">
+      <div class="curl-scale"><span>↩ in-turn</span><span>out-turn ↪</span></div>
+      <button id="btn-throw">Hold to charge — release to throw</button>
+      <button id="btn-sweep" class="sweep">🧹 SWEEP! (hold)</button>
+    </div>
+
+    <div class="card">
+      <h2>Scoreboard</h2>
+      <table id="board"></table>
+      <p class="fine">Only the team closest to the button scores — one point per stone inside the opponent's best. 🔨 = hammer (throws last).</p>
+    </div>
+
+    <div class="card setup">
+      <h2>Match setup</h2>
+      <label>Opponent
+        <select id="opt-mode">
+          <option value="0">AI · Rookie</option>
+          <option value="1" selected>AI · Club player</option>
+          <option value="2">AI · Champion</option>
+          <option value="3">Two players (same keyboard)</option>
+        </select></label>
+      <label>Ends
+        <select id="opt-ends"><option>4</option><option selected>6</option><option>8</option></select></label>
+      <button id="btn-start">Start new match</button>
+    </div>
+  </aside>
+</main>
+
+<footer>Glacier House — an original offline curling game. Keyboard: ←/→ aim · Q/E curl · hold Space to charge · hold S to sweep · H help.</footer>
+<script>
+// ===== engine (physics, rules, AI) =====
+// Glacier House — pure curling engine: physics, rules, scoring and the AI.
+// No DOM in here, so the same module runs in the browser and in Node tests.
+
+const SHEET = {
+  width: 960, height: 540,          // play field inside the canvas
+  houseX: 790, houseY: 270,         // tee / button
+  houseR: 150,                      // 12-foot ring radius (px)
+  stoneR: 17,
+  startX: 90, startY: 270,          // hack / delivery point
+  hogX: 545,                        // far hog line
+  backX: 955,                       // back line
+  sideTop: 28, sideBottom: 512,
+};
+const FRICTION = 96;         // px/s^2 deceleration on clean ice
+const SWEPT_FRICTION = 76;   // while sweeping
+const RESTITUTION = 0.93;
+const STONES_PER_END = 8;
+
+let nextId = 1;
+function makeStone(team, x, y) {
+  return { id: nextId++, team, x, y, vx: 0, vy: 0, spin: 0, angle: Math.random() * 6.28, moving: false, out: false, trail: [] };
+}
+const speed = s => Math.hypot(s.vx, s.vy);
+const distToButton = s => Math.hypot(s.x - SHEET.houseX, s.y - SHEET.houseY);
+const inHouse = s => !s.out && distToButton(s) <= SHEET.houseR + SHEET.stoneR;
+
+// One physics step. `sweeping` applies to the delivered stone only.
+// Returns collision events [{a,b,impact}] for sound / effects.
+function stepPhysics(stones, dt, deliveredId = null, sweeping = false) {
+  const events = [];
+  const sub = Math.max(1, Math.ceil(dt / (1 / 240)));
+  const h = dt / sub;
+  for (let k = 0; k < sub; k++) {
+    for (const s of stones) {
+      if (s.out) continue;
+      const v = speed(s);
+      if (v <= 0) { s.moving = false; continue; }
+      s.moving = true;
+      const swept = sweeping && s.id === deliveredId;
+      const fric = swept ? SWEPT_FRICTION : FRICTION;
+      // Curl: lateral acceleration grows as the stone slows (real curling
+      // stones bend most late in the slide); sweeping straightens the path.
+      const curl = s.spin * (5 + 20 * Math.max(0, 1 - v / 620)) * (swept ? 0.3 : 1);
+      const px = -s.vy / v, py = s.vx / v; // left-hand perpendicular
+      s.vx += px * curl * h; s.vy += py * curl * h;
+      const nv = speed(s);
+      const dec = Math.min(nv, fric * h);
+      s.vx -= (s.vx / nv) * dec; s.vy -= (s.vy / nv) * dec;
+      if (speed(s) < 4) { s.vx = 0; s.vy = 0; s.moving = false; }
+      s.x += s.vx * h; s.y += s.vy * h;
+      s.angle += s.spin * h * 1.6;
+      // Out of play: fully past a side line or the back line.
+      if (s.y < SHEET.sideTop - SHEET.stoneR || s.y > SHEET.sideBottom + SHEET.stoneR || s.x > SHEET.backX + SHEET.stoneR) {
+        s.out = true; s.vx = 0; s.vy = 0; s.moving = false;
+      }
+    }
+    // Stone-stone collisions: equal mass, exchange normal velocity.
+    for (let i = 0; i < stones.length; i++) for (let j = i + 1; j < stones.length; j++) {
+      const a = stones[i], b = stones[j];
+      if (a.out || b.out) continue;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const d = Math.hypot(dx, dy), min = SHEET.stoneR * 2;
+      if (d === 0 || d >= min) continue;
+      const nx = dx / d, ny = dy / d, overlap = (min - d) / 2;
+      a.x -= nx * overlap; a.y -= ny * overlap;
+      b.x += nx * overlap; b.y += ny * overlap;
+      const rvn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+      if (rvn < 0) {
+        const imp = -(1 + RESTITUTION) * rvn / 2;
+        a.vx -= imp * nx; a.vy -= imp * ny;
+        b.vx += imp * nx; b.vy += imp * ny;
+        a.spin *= 0.55; b.spin = a.spin * 0.4;
+        events.push({ a: a.id, b: b.id, impact: -rvn });
+      }
+    }
+  }
+  return events;
+}
+
+const anyMoving = stones => stones.some(s => !s.out && speed(s) > 0);
+
+// Simulate a shot on a clone; returns final stones. Used by AI + preview.
+function simulate(stones, shot, team) {
+  const sim = stones.filter(s => !s.out).map(s => ({ ...s, trail: [] }));
+  const stone = makeStone(team, SHEET.startX, SHEET.startY);
+  stone.vx = Math.cos(shot.angle) * shot.power;
+  stone.vy = Math.sin(shot.angle) * shot.power;
+  stone.spin = shot.spin;
+  sim.push(stone);
+  let touched = false;
+  for (let t = 0; t < 30 && anyMoving(sim); t += 1 / 60) {
+    const ev = stepPhysics(sim, 1 / 60, stone.id, !!shot.sweep);
+    if (ev.length) touched = true;
+  }
+  applyHogRule(sim, stone.id, touched);
+  return sim;
+}
+
+// A delivered stone that stops short of the hog line without touching
+// another stone is removed (simplified hog-line rule).
+function applyHogRule(stones, deliveredId, touched) {
+  const s = stones.find(x => x.id === deliveredId);
+  if (s && !s.out && !touched && s.x + SHEET.stoneR < SHEET.hogX) { s.out = true; return true; }
+  return false;
+}
+
+// Real curling scoring: only the team with the closest stone scores, one
+// point per stone closer than the opponent's best.
+function scoreEnd(stones) {
+  const live = stones.filter(inHouse).sort((a, b) => distToButton(a) - distToButton(b));
+  if (!live.length) return { team: null, points: 0, counting: [] };
+  const winner = live[0].team;
+  const counting = [];
+  for (const s of live) { if (s.team !== winner) break; counting.push(s.id); }
+  return { team: winner, points: counting.length, counting };
+}
+
+// Position evaluation from `team`'s point of view (for the AI).
+function evaluate(stones, team) {
+  const sc = scoreEnd(stones);
+  let v = 0;
+  if (sc.team === team) v += 100 + sc.points * 42;
+  else if (sc.team !== null) v -= 100 + sc.points * 42;
+  for (const s of stones) {
+    if (s.out) continue;
+    const d = distToButton(s);
+    const closeness = Math.max(0, 1 - d / (SHEET.houseR * 1.9));
+    const guard = s.x > SHEET.hogX && s.x < SHEET.houseX - SHEET.houseR && Math.abs(s.y - SHEET.houseY) < 70 ? 7 : 0;
+    v += (s.team === team ? 1 : -1) * (closeness * closeness * 46 + guard);
+  }
+  return v;
+}
+
+// AI shot search: grid over angle/power/spin, scored by simulation.
+// difficulty: 0 rookie (noisy, coarse), 1 club, 2 champion (fine + sweep).
+function chooseShot(stones, team, difficulty = 1, rng = Math.random) {
+  const baseAngle = Math.atan2(SHEET.houseY - SHEET.startY, SHEET.houseX - SHEET.startX);
+  const spreads = [0.055, 0.04, 0.03][difficulty];
+  const powers = difficulty === 2
+    ? [330, 355, 375, 395, 420, 455, 500, 550]
+    : [340, 370, 400, 440, 500];
+  const spins = difficulty === 0 ? [0] : [-0.75, -0.4, 0, 0.4, 0.75];
+  let best = null;
+  for (const power of powers) for (let ai = -4; ai <= 4; ai++) for (const spin of spins) {
+    const shot = { angle: baseAngle + ai * spreads / 2, power, spin, sweep: difficulty === 2 && power < 430 };
+    const value = evaluate(simulate(stones, shot, team), team);
+    if (!best || value > best.value) best = { ...shot, value };
+  }
+  // Human error, shrinking with difficulty.
+  const err = [0.012, 0.006, 0.0025][difficulty];
+  best.angle += (rng() - 0.5) * 2 * err;
+  best.power *= 1 + (rng() - 0.5) * 2 * err * 1.6;
+  best.spin = Math.max(-1, Math.min(1, best.spin + (rng() - 0.5) * err * 4));
+  return best;
+}
+
+// Match state machine (ends, hammer, turn order).
+function newMatch(ends = 6) {
+  return {
+    ends, end: 1, hammer: 1,           // team 1 (yellow) starts with hammer
+    score: [0, 0], endScores: [],       // per-end [red, yellow]
+    thrown: [0, 0], stones: [], over: false, winner: null,
+  };
+}
+function currentTeam(m) {
+  const total = m.thrown[0] + m.thrown[1];
+  const first = 1 - m.hammer;           // non-hammer throws first
+  return total % 2 === 0 ? first : m.hammer;
+}
+const endComplete = m => m.thrown[0] >= STONES_PER_END && m.thrown[1] >= STONES_PER_END;
+
+// Settle a finished end; returns {team, points} and advances the match.
+function settleEnd(m) {
+  const sc = scoreEnd(m.stones);
+  const row = [0, 0];
+  if (sc.team !== null) { row[sc.team] = sc.points; m.score[sc.team] += sc.points; m.hammer = 1 - sc.team; }
+  m.endScores.push(row);
+  const lastEnd = m.end >= m.ends;
+  if (lastEnd && m.score[0] !== m.score[1]) {
+    m.over = true; m.winner = m.score[0] > m.score[1] ? 0 : 1;
+  } else {
+    if (lastEnd) m.ends += 1;           // tied: extra end
+    m.end += 1; m.thrown = [0, 0]; m.stones = [];
+  }
+  return sc;
+}
+
+// ===== app (rendering, input, sound) =====
+
+const $ = id => document.getElementById(id);
+const canvas = $('ice'), ctx = canvas.getContext('2d');
+const TEAMS = [{ name: 'RED', main: '#d92b1f', light: '#ff8a7a' },
+               { name: 'YELLOW', main: '#f2b705', light: '#ffe98a' }];
+
+let match = newMatch(6);
+let mode = 1;                    // 0-2 AI difficulty, 3 = two players
+let phase = 'aim';               // aim | charging | sliding | ai | over
+let aimAngle = 0, curl = 0.35, power = 0, chargeDir = 1;
+let delivered = null, touched = false, sweeping = false, sweepHeld = false;
+let particles = [], bannerTimer = 0, soundOn = true, lastTime = performance.now();
+const mouse = { x: SHEET.houseX, y: SHEET.houseY, down: false };
+
+// ---------- sound (WebAudio, synthesized — no assets) ----------
+let AC = null;
+function audio() { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); return AC; }
+function tone(freq, dur, gain = 0.12, type = 'sine', slideTo = null) {
+  if (!soundOn) return;
+  try {
+    const ac = audio(), o = ac.createOscillator(), g = ac.createGain();
+    o.type = type; o.frequency.value = freq;
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, ac.currentTime + dur);
+    g.gain.setValueAtTime(gain, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + dur);
+    o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime + dur);
+  } catch (e) { /* audio unavailable */ }
+}
+function noiseBurst(dur, gain, freq) {
+  if (!soundOn) return;
+  try {
+    const ac = audio(), buf = ac.createBuffer(1, ac.sampleRate * dur, ac.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length);
+    const src = ac.createBufferSource(); src.buffer = buf;
+    const f = ac.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq;
+    const g = ac.createGain(); g.gain.value = gain;
+    src.connect(f).connect(g).connect(ac.destination); src.start();
+  } catch (e) { /* ignore */ }
+}
+const sfx = {
+  release: () => noiseBurst(0.5, 0.10, 900),
+  clack: v => { tone(1900 + v * 4, 0.09, Math.min(0.3, 0.05 + v / 900), 'triangle', 900); noiseBurst(0.06, 0.12, 3200); },
+  sweep: () => noiseBurst(0.16, 0.05, 2400),
+  score: () => { tone(660, 0.16, 0.12); setTimeout(() => tone(880, 0.22, 0.12), 130); },
+  win: () => [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => tone(f, 0.3, 0.13), i * 150)),
+};
+
+// ---------- match flow ----------
+const isHumanTurn = () => mode === 3 || currentTeam(match) === 0;
+function banner(text, ms = 2600) {
+  const b = $('banner'); b.textContent = text; b.classList.remove('hidden');
+  clearTimeout(bannerTimer); bannerTimer = setTimeout(() => b.classList.add('hidden'), ms);
+}
+function startMatch() {
+  mode = +$('opt-mode').value;
+  match = newMatch(+$('opt-ends').value);
+  phase = 'aim'; delivered = null; particles = [];
+  $('overlay').classList.add('hidden');
+  banner('End 1 — Yellow has the hammer 🔨');
+  refreshHud(); maybeAi();
+}
+function throwStone(shot) {
+  const team = currentTeam(match);
+  delivered = makeStone(team, SHEET.startX, SHEET.startY);
+  delivered.vx = Math.cos(shot.angle) * shot.power;
+  delivered.vy = Math.sin(shot.angle) * shot.power;
+  delivered.spin = shot.spin;
+  delivered.trail = [{ x: delivered.x, y: delivered.y }];
+  match.stones.push(delivered);
+  match.thrown[team]++;
+  touched = false; phase = 'sliding';
+  sfx.release(); refreshHud();
+}
+function finishShot() {
+  if (delivered && applyHogRule(match.stones, delivered.id, touched))
+    banner('Hogged! Stone removed — it never crossed the hog line');
+  delivered = null; sweeping = false;
+  if (endComplete(match)) return finishEnd();
+  phase = 'aim'; power = 0; refreshHud(); maybeAi();
+}
+function finishEnd() {
+  const sc = scoreEnd(match.stones);
+  const counting = new Set(sc.counting);
+  match.stones.forEach(s => s.counting = counting.has(s.id));
+  const msg = sc.team === null ? 'Blank end — no score, hammer stays'
+    : `${TEAMS[sc.team].name} scores ${sc.points}!`;
+  banner(msg, 3400); if (sc.team !== null) sfx.score();
+  phase = 'between';
+  setTimeout(() => {
+    settleEnd(match); refreshHud();
+    if (match.over) {
+      phase = 'over'; sfx.win();
+      showOverlay(`🏆 ${TEAMS[match.winner].name} wins ${match.score[match.winner]}–${match.score[1 - match.winner]}!`,
+        `<p>A championship performance on the Glacier House ice. Final score after ${match.endScores.length} ends:</p>
+         <p style="font-size:22px;margin:10px 0"><b style="color:#ff8a7a">RED ${match.score[0]}</b> · <b style="color:#ffe98a">YELLOW ${match.score[1]}</b></p>`,
+        'Play again');
+    } else {
+      phase = 'aim'; power = 0;
+      banner(`End ${match.end} — ${TEAMS[match.hammer].name} has the hammer 🔨`);
+      refreshHud(); maybeAi();
+    }
+  }, 2600);
+}
+function maybeAi() {
+  if (match.over || phase !== 'aim' || isHumanTurn()) return;
+  phase = 'ai'; refreshHud();
+  setTimeout(() => {
+    const shot = chooseShot(match.stones, currentTeam(match), mode);
+    aimAngle = shot.angle; curl = shot.spin;
+    setTimeout(() => throwStone(shot), 650);
+  }, 700);
+}
+
+// ---------- HUD ----------
+function refreshHud() {
+  $('score-red').textContent = match.score[0];
+  $('score-yellow').textContent = match.score[1];
+  $('end-num').textContent = Math.min(match.end, match.ends);
+  $('end-of').textContent = '/ ' + match.ends;
+  $('hammer-red').classList.toggle('on', match.hammer === 0);
+  $('hammer-yellow').classList.toggle('on', match.hammer === 1);
+  const team = currentTeam(match);
+  $('turn-label').innerHTML = match.over ? 'Match over'
+    : phase === 'ai' ? `🤖 ${TEAMS[team].name} is thinking…`
+    : phase === 'sliding' ? `${TEAMS[team].name} stone sliding — SWEEP!`
+    : `${mode === 3 ? TEAMS[team].name + ' to throw' : team === 0 ? 'Your stone (RED)' : 'Yellow to throw'}`;
+  $('turn-label').style.color = TEAMS[team].light;
+  $('stones-left').innerHTML = [0, 1].map(t =>
+    `<span>${TEAMS[t].name} ` + Array.from({ length: STONES_PER_END }, (_, i) =>
+      `<span class="pip ${t ? 'yellow' : 'red'}${i < match.thrown[t] ? ' spent' : ''}"></span>`).join('') + '</span>').join('');
+  let html = '<tr><th>End</th>' + match.endScores.map((_, i) => `<th>${i + 1}</th>`).join('') + '<th>Total</th></tr>';
+  for (const t of [0, 1]) html += `<tr><td style="color:${TEAMS[t].light};font-weight:700">${TEAMS[t].name}</td>`
+    + match.endScores.map(r => `<td>${r[t] || '·'}</td>`).join('')
+    + `<td class="total">${match.score[t]}</td></tr>`;
+  $('board').innerHTML = html;
+  $('curl-val').textContent = Math.abs(curl) < 0.08 ? 'straight'
+    : (curl > 0 ? 'out-turn ↪ ' : 'in-turn ↩ ') + Math.round(Math.abs(curl) * 100) + '%';
+}
+function showOverlay(title, bodyHtml, btn) {
+  const o = $('overlay');
+  o.innerHTML = `<div class="panel"><h2>${title}</h2>${bodyHtml}<button id="ov-btn">${btn}</button></div>`;
+  o.classList.remove('hidden');
+  $('ov-btn').onclick = () => { o.classList.add('hidden'); if (match.over) startMatch(); };
+}
+function showHelp() {
+  showOverlay('🥌 How to play Glacier House', `
+    <p>Two teams slide <b>8 stones</b> each per end toward the house. Closest to the
+    <b>button</b> (centre) scores — one point for every stone inside the opponent's best.</p>
+    <ul>
+      <li><b>Aim</b> with the mouse (←/→ for fine aim). The dotted line previews the curl.</li>
+      <li><b>Curl</b>: Q/E or the slider. Stones bend late in the slide — aim off and let it curl in.</li>
+      <li><b>Throw</b>: hold mouse / Space / the orange button to charge, release to deliver.
+          The white mark is draw weight to the house; more power = takeout.</li>
+      <li><b>Sweep</b>: hold mouse / S / the green button while your stone slides.
+          Sweeping melts the pebble — the stone travels farther and straighter.</li>
+      <li>Stones stopping short of the <b>hog line</b> untouched are removed. Knock guards
+          and counters out with takeouts; hide behind guards with draws.</li>
+      <li>The <b>hammer</b> 🔨 throws last each end and passes to the team that didn't score.
+          Tied after the last end? Extra end!</li>
+    </ul>`, 'Got it — play');
+}
+
+// ---------- rendering ----------
+const pebbles = Array.from({ length: 900 }, () => [Math.random() * 960, Math.random() * 540, Math.random()]);
+function drawIce() {
+  const g = ctx.createLinearGradient(0, 0, 0, 540);
+  g.addColorStop(0, '#eef7ff'); g.addColorStop(0.5, '#d9ecfc'); g.addColorStop(1, '#c4def6');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, 960, 540);
+  for (const [x, y, r] of pebbles) {
+    ctx.fillStyle = `rgba(255,255,255,${0.25 + r * 0.4})`;
+    ctx.beginPath(); ctx.arc(x, y, 1 + r * 1.6, 0, 7); ctx.fill();
+  }
+  // arena surround + sheet border
+  ctx.strokeStyle = '#7fb2dd'; ctx.lineWidth = 3;
+  ctx.strokeRect(14, SHEET.sideTop - 14, 932, SHEET.sideBottom - SHEET.sideTop + 28);
+  ctx.fillStyle = 'rgba(20,60,110,.08)';
+  ctx.fillRect(14, SHEET.sideTop - 14, 932, 14); ctx.fillRect(14, SHEET.sideBottom, 932, 14);
+  const line = (x, color, w = 3, dash = []) => {
+    ctx.strokeStyle = color; ctx.lineWidth = w; ctx.setLineDash(dash);
+    ctx.beginPath(); ctx.moveTo(x, SHEET.sideTop - 14); ctx.lineTo(x, SHEET.sideBottom + 14); ctx.stroke(); ctx.setLineDash([]);
+  };
+  line(SHEET.hogX, '#d92b1f', 7);                       // hog line
+  line(SHEET.houseX, 'rgba(30,80,140,.55)', 2);         // tee line
+  line(SHEET.backX, 'rgba(30,80,140,.55)', 2);          // back line
+  ctx.strokeStyle = 'rgba(30,80,140,.35)'; ctx.lineWidth = 2; ctx.setLineDash([10, 8]);
+  ctx.beginPath(); ctx.moveTo(20, SHEET.houseY); ctx.lineTo(946, SHEET.houseY); ctx.stroke(); ctx.setLineDash([]);
+  // house rings
+  const ring = (r, color) => { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(SHEET.houseX, SHEET.houseY, r, 0, 7); ctx.fill(); };
+  ring(150, '#2b6cb0'); ring(112, '#f4faff'); ring(74, '#d92b1f'); ring(38, '#f4faff'); ring(15, '#2b6cb0');
+  ctx.fillStyle = 'rgba(255,255,255,.20)';
+  ctx.beginPath(); ctx.ellipse(SHEET.houseX - 40, SHEET.houseY - 70, 130, 42, -0.4, 0, 7); ctx.fill();
+  // hack
+  ctx.fillStyle = '#33506e'; ctx.fillRect(SHEET.startX - 16, SHEET.startY - 4, 32, 8);
+  ctx.fillStyle = 'rgba(30,80,140,.75)'; ctx.font = '700 13px system-ui';
+  ctx.fillText('HOG LINE', SHEET.hogX - 34, SHEET.sideTop - 20 + 14);
+  ctx.fillText('THE HOUSE', SHEET.houseX - 36, SHEET.sideTop + 4);
+}
+function drawStone(s) {
+  if (s.out) return;
+  // brush trail
+  if (s.trail && s.trail.length > 1) {
+    ctx.strokeStyle = 'rgba(255,255,255,.55)'; ctx.lineWidth = 15; ctx.lineCap = 'round';
+    ctx.beginPath(); s.trail.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); ctx.stroke();
+    ctx.strokeStyle = 'rgba(160,205,245,.5)'; ctx.lineWidth = 7; ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(20,50,90,.30)';
+  ctx.beginPath(); ctx.ellipse(s.x + 4, s.y + 7, 17, 12, 0, 0, 7); ctx.fill();
+  const g = ctx.createRadialGradient(s.x - 6, s.y - 7, 3, s.x, s.y, 18);
+  g.addColorStop(0, '#9fb4c4'); g.addColorStop(0.55, '#5d7183'); g.addColorStop(1, '#33424f');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(s.x, s.y, SHEET.stoneR, 0, 7); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,.5)'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(s.x, s.y, SHEET.stoneR - 3.5, 0, 7); ctx.stroke();
+  if (s.counting) {
+    ctx.strokeStyle = '#ffd23e'; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.arc(s.x, s.y, SHEET.stoneR + 5, 0, 7); ctx.stroke();
+  }
+  // handle, rotating with the stone
+  ctx.save(); ctx.translate(s.x, s.y); ctx.rotate(s.angle);
+  ctx.fillStyle = TEAMS[s.team].main;
+  ctx.beginPath(); ctx.roundRect(-11, -4.5, 22, 9, 4.5); ctx.fill();
+  ctx.fillStyle = TEAMS[s.team].light;
+  ctx.beginPath(); ctx.roundRect(-11, -4.5, 22, 3.5, 2); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = 'rgba(255,255,255,.85)';
+  ctx.beginPath(); ctx.ellipse(s.x - 6, s.y - 8, 5, 3, -0.6, 0, 7); ctx.fill();
+}
+function drawAim() {
+  if (phase !== 'aim' && phase !== 'charging' && phase !== 'ai') return;
+  const team = currentTeam(match);
+  const ghost = { ...makeStone(team, SHEET.startX, SHEET.startY), angle: 0, trail: [] };
+  drawStone(ghost);
+  const p = phase === 'charging' ? 240 + power * 330 : 372;
+  const sim = simulate(match.stones, { angle: aimAngle, power: p, spin: curl }, team);
+  const mine = sim[sim.length - 1];
+  // predicted path (re-simulate recording points)
+  ctx.strokeStyle = 'rgba(20,90,160,.75)'; ctx.lineWidth = 3; ctx.setLineDash([2, 9]); ctx.lineCap = 'round';
+  ctx.beginPath();
+  const probe = simulate(match.stones, { angle: aimAngle, power: p, spin: curl }, team);
+  void probe;
+  // cheap path: step a lone stone with the same curl model
+  let x = SHEET.startX, y = SHEET.startY;
+  let vx = Math.cos(aimAngle) * p, vy = Math.sin(aimAngle) * p;
+  ctx.moveTo(x, y);
+  for (let t = 0; t < 900; t++) {
+    const v = Math.hypot(vx, vy); if (v < 5) break;
+    const c = curl * (5 + 20 * Math.max(0, 1 - v / 620));
+    vx += (-vy / v) * c / 60; vy += (vx / v) * c / 60;
+    const nv = Math.hypot(vx, vy), dec = Math.min(nv, 96 / 60);
+    vx -= vx / nv * dec; vy -= vy / nv * dec;
+    x += vx / 60; y += vy / 60;
+    if (t % 4 === 0) ctx.lineTo(x, y);
+    if (x > 950 || y < 20 || y > 520) break;
+  }
+  ctx.stroke(); ctx.setLineDash([]);
+  if (!mine.out) {
+    ctx.strokeStyle = TEAMS[team].main; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(mine.x, mine.y, SHEET.stoneR + 3, 0, 7); ctx.stroke();
+  }
+}
+function drawSweepers() {
+  if (!sweeping || !delivered || delivered.out) return;
+  const v = speed(delivered); if (!v) return;
+  const ux = delivered.vx / v, uy = delivered.vy / v;
+  for (const side of [-1, 1]) {
+    const bx = delivered.x + ux * 34 - uy * side * 20;
+    const by = delivered.y + uy * 34 + ux * side * 20 + Math.sin(performance.now() / 45 + side) * 7;
+    ctx.strokeStyle = '#8a5a2b'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(bx - ux * 46, by - uy * 46 - 26); ctx.lineTo(bx, by); ctx.stroke();
+    ctx.fillStyle = '#ffd23e';
+    ctx.beginPath(); ctx.ellipse(bx, by, 15, 8, Math.atan2(uy, ux), 0, 7); ctx.fill();
+  }
+}
+function draw() {
+  drawIce();
+  for (const s of match.stones) drawStone(s);
+  drawAim(); drawSweepers();
+  particles = particles.filter(p => p.life > 0);
+  for (const p of particles) {
+    ctx.fillStyle = `rgba(255,255,255,${p.life})`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill();
+  }
+  $('power-fill').style.width = (phase === 'charging' ? power * 100 : 0) + '%';
+  $('power-val').textContent = phase === 'charging'
+    ? (power < 0.34 ? 'guard weight' : power < 0.52 ? 'draw weight' : power < 0.75 ? 'hit weight' : 'TAKEOUT!') : '';
+}
+
+// ---------- main loop ----------
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastTime) / 1000); lastTime = now;
+  if (phase === 'charging') {
+    power += chargeDir * dt * 0.85;
+    if (power >= 1) { power = 1; chargeDir = -1; }
+    if (power <= 0) { power = 0; chargeDir = 1; }
+  }
+  if (phase === 'sliding') {
+    sweeping = sweepHeld && delivered && !delivered.out && speed(delivered) > 30;
+    if (sweeping && Math.random() < 0.5) {
+      sfx.sweep();
+      particles.push({ x: delivered.x + 30, y: delivered.y + (Math.random() - 0.5) * 44, r: 2 + Math.random() * 3, life: 0.8 });
+    }
+    const events = stepPhysics(match.stones, dt, delivered && delivered.id, sweeping);
+    for (const e of events) { touched = true; sfx.clack(e.impact); }
+    if (delivered && !delivered.out && speed(delivered) > 0)
+      delivered.trail.push({ x: delivered.x, y: delivered.y });
+    particles.forEach(p => p.life -= dt * 1.4);
+    if (!anyMoving(match.stones)) finishShot();
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+
+// ---------- input ----------
+function canvasPos(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * 960 / r.width, y: (e.clientY - r.top) * 540 / r.height };
+}
+canvas.addEventListener('mousemove', e => {
+  const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y;
+  if ((phase === 'aim' || phase === 'charging') && isHumanTurn())
+    aimAngle = Math.atan2(p.y - SHEET.startY, Math.max(60, p.x - SHEET.startX));
+});
+function pressDown() {
+  audio();
+  if (phase === 'sliding') { sweepHeld = true; $('btn-sweep').classList.add('active'); }
+  else if (phase === 'aim' && isHumanTurn()) { phase = 'charging'; power = 0; chargeDir = 1; }
+}
+function pressUp() {
+  sweepHeld = false; $('btn-sweep').classList.remove('active');
+  if (phase === 'charging' && isHumanTurn())
+    throwStone({ angle: aimAngle, power: 240 + power * 330, spin: curl });
+}
+canvas.addEventListener('mousedown', pressDown);
+window.addEventListener('mouseup', pressUp);
+$('btn-throw').addEventListener('mousedown', pressDown);
+$('btn-sweep').addEventListener('mousedown', () => { sweepHeld = true; $('btn-sweep').classList.add('active'); });
+$('curl').addEventListener('input', e => { curl = e.target.value / 100; refreshHud(); });
+window.addEventListener('keydown', e => {
+  if (e.repeat) return;
+  const k = e.key.toLowerCase();
+  if (k === ' ') { e.preventDefault(); pressDown(); }
+  if (k === 's') { sweepHeld = true; $('btn-sweep').classList.add('active'); }
+  if (k === 'arrowleft') aimAngle -= 0.004;
+  if (k === 'arrowright') aimAngle += 0.004;
+  if (k === 'q') { curl = Math.max(-1, curl - 0.1); $('curl').value = curl * 100; refreshHud(); }
+  if (k === 'e') { curl = Math.min(1, curl + 0.1); $('curl').value = curl * 100; refreshHud(); }
+  if (k === 'h') showHelp();
+});
+window.addEventListener('keyup', e => {
+  if (e.key === ' ') pressUp();
+  if (e.key.toLowerCase() === 's') { sweepHeld = false; $('btn-sweep').classList.remove('active'); }
+});
+$('btn-help').onclick = showHelp;
+$('btn-new').onclick = startMatch;
+$('btn-start').onclick = startMatch;
+$('btn-sound').onclick = () => { soundOn = !soundOn; $('btn-sound').textContent = soundOn ? '🔊 Sound' : '🔇 Muted'; };
+
+// ---------- staged scenes for screenshots (?shot=1..4) ----------
+function stage(n) {
+  const put = (team, x, y, counting = false) => {
+    const s = makeStone(team, x, y); s.counting = counting; match.stones.push(s); return s;
+  };
+  if (n === 1) {           // cover: mid-end battle in the house, aiming
+    match = newMatch(6); match.end = 3; match.score = [3, 2];
+    match.endScores = [[2, 0], [1, 2]]; match.hammer = 1;
+    match.thrown = [5, 5];
+    put(0, 788, 252, true); put(1, 826, 300); put(0, 742, 316);
+    put(1, 700, 238); put(0, 668, 282); put(1, 872, 226);
+    put(0, 640, 196); put(1, 612, 352);
+    const t = put(1, 430, 300);
+    t.trail = Array.from({ length: 26 }, (_, i) => ({ x: 120 + i * 12, y: 272 + Math.sin(i / 5) * 16 + i * 1.1 }));
+    match.thrown = [5, 6]; phase = 'aim'; aimAngle = -0.045; curl = 0.55;
+    $('curl').value = 55;
+    banner('End 3 — RED lying 1 · Yellow has the hammer 🔨', 999999);
+  } else if (n === 2) {    // takeout moment with brush trail
+    match = newMatch(6); match.end = 5; match.score = [4, 4];
+    match.endScores = [[2, 0], [0, 2], [2, 0], [0, 2]]; match.hammer = 0;
+    match.thrown = [7, 7];
+    put(1, 792, 268, true); put(0, 820, 322); put(1, 748, 214);
+    const t = put(0, 560, 262);
+    t.trail = Array.from({ length: 34 }, (_, i) => ({ x: 110 + i * 13.5, y: 270 + Math.sin(i / 6) * 10 - i * 0.25 }));
+    delivered = t; sweeping = true; t.vx = 300; t.vy = -8; t.spin = 0.4;
+    phase = 'sliding';
+    banner('Takeout weight — sweep it home! 🧹', 999999);
+  } else if (n === 3) {    // help over a live sheet
+    stage(1); $('banner').classList.add('hidden'); showHelp();
+  } else if (n === 4) {    // end result, counting stones ringed
+    match = newMatch(6); match.end = 6; match.score = [5, 4];
+    match.endScores = [[2, 0], [0, 2], [2, 0], [0, 1], [1, 1]]; match.hammer = 1;
+    match.thrown = [8, 8];
+    put(0, 786, 258, true); put(0, 824, 296, true); put(1, 742, 330);
+    put(1, 700, 222); put(0, 664, 286); put(1, 880, 240);
+    put(0, 632, 190); put(1, 606, 360); put(0, 858, 352); put(1, 716, 392);
+    phase = 'between';
+    banner('RED scores 2! Counting stones ringed in gold', 999999);
+  }
+  refreshHud();
+}
+
+const shot = new URLSearchParams(location.search).get('shot');
+if (shot) stage(+shot); else { refreshHud(); banner('End 1 — Yellow has the hammer 🔨'); }
+requestAnimationFrame(frame);
+
+</script>
+</body>
+</html>
